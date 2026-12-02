@@ -351,6 +351,12 @@ def classement(df_s):
 st.set_page_config(page_title="PredictAi", page_icon="⚽")
 st.title("⚽ PredictAi")
 st.caption("Pronostics football par statistiques")
+st.info(
+    "PredictAi est un outil d'information statistique : il ne prend aucun pari. "
+    "Les probabilités sont des estimations, aucun résultat n'est garanti, et ce n'est pas un conseil de pari. "
+    "Réservé aux personnes majeures. Les jeux d'argent comportent des risques (perte d'argent, dépendance) : "
+    "ne misez jamais plus que ce que vous pouvez perdre."
+)
 
 nom_comp = st.selectbox("Compétition", COMPETITIONS)
 est_ligue = nom_comp in CHAMPIONNATS
