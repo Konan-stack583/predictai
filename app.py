@@ -1,0 +1,538 @@
+import re
+import time
+import urllib.request
+import numpy as np
+import pandas as pd
+import streamlit as st
+from math import exp, factorial
+
+# ---------- RÉGLAGES ----------
+SAISONS = ["2223", "2324", "2425", "2526", "2627"]
+CHAMPIONNATS = {
+    "Ligue 1 (France)": "F1",
+    "Premier League (Angleterre)": "E0",
+    "La Liga (Espagne)": "SP1",
+    "Serie A (Italie)": "I1",
+    "Bundesliga (Allemagne)": "D1",
+}
+NOM_LDC = "Ligue des champions (UEFA)"
+NOM_CAN = "CAN (Coupe d'Afrique des nations)"
+COMPETITIONS = list(CHAMPIONNATS.keys()) + [NOM_LDC, NOM_CAN]
+
+DEMI_VIE = 500        # championnats
+LISSAGE = 3
+LDC_DEMI_VIE = 365    # Ligue des champions
+LDC_LISSAGE = 6
+CAN_DEMI_VIE = 730    # CAN
+CAN_LISSAGE = 4
+PART_COTES = 0.75     # part des cotes dans le mélange (si les cotes sont saisies)
+
+SAISONS_LDC = ["2020-21", "2021-22", "2022-23", "2023-24", "2024-25", "2025-26", "2026-27"]
+URL_LDC = "https://raw.githubusercontent.com/openfootball/europe-champions-league/master/{}/cl.txt"
+URL_INTER = "https://raw.githubusercontent.com/martj42/international_results/master/results.csv"
+
+MOIS = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+        "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12}
+RE_DATE = re.compile(r"^\s*(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+([A-Z][a-z]{2})\s+(\d{1,2})(?:\s+(\d{4}))?\s*$")
+RE_MATCH = re.compile(r"^\s*(?:\d{1,2}:\d{2}\s+)?(.+?\([A-Z]{3}\))\s+v\s+(.+?\([A-Z]{3}\))\s+(\d+-\d+.*)$")
+RE_SCORE = re.compile(r"(\d+)-(\d+)")
+
+
+# ---------- 1. DONNÉES ----------
+@st.cache_data(ttl=3600)
+def charger_ligue(code):
+    morceaux = []
+    for s in SAISONS:
+        url = f"https://www.football-data.co.uk/mmz4281/{s}/{code}.csv"
+        try:
+            df = pd.read_csv(url, encoding="latin-1")
+            df = df[["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]].dropna()
+            df["Saison"] = s
+            morceaux.append(df)
+        except Exception:
+            pass
+    if not morceaux:
+        return None
+    df = pd.concat(morceaux, ignore_index=True)
+    df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, format="mixed", errors="coerce")
+    df["neutral"] = False
+    return df.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+
+
+def score_90(s):
+    """Score après 90 minutes (on ignore prolongations et tirs au but)."""
+    m_par = re.search(r"\(([^)]*)\)", s)
+    if ("a.e.t." in s or "pen." in s) and m_par:
+        m = RE_SCORE.match(m_par.group(1).strip())
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    m = RE_SCORE.match(s)
+    return int(m.group(1)), int(m.group(2))
+
+
+def lire_fichier_ldc(texte, saison):
+    """Transforme le texte d'une saison de LDC en liste de matchs."""
+    an_debut = int(saison[:4])
+    date = None
+    neutre = False
+    matchs = []
+    for l in texte.splitlines():
+        sl = l.strip()
+        if not sl or sl[0] in "#=":
+            continue
+        if not sl[0].isalnum():  # ligne d'étape (League, Playoffs, Finals...)
+            neutre = sl.endswith(", Final")
+            continue
+        md = RE_DATE.match(l)
+        if md:
+            mois = MOIS[md.group(1)]
+            if md.group(3):
+                an = int(md.group(3))
+            else:
+                an = an_debut if mois >= 7 else an_debut + 1
+            date = pd.Timestamp(year=an, month=mois, day=int(md.group(2)))
+            continue
+        mm = RE_MATCH.match(l)
+        if mm and date is not None:
+            g1, g2 = score_90(mm.group(3))
+            matchs.append({"Saison": saison, "Date": date,
+                           "HomeTeam": mm.group(1), "AwayTeam": mm.group(2),
+                           "FTHG": g1, "FTAG": g2, "neutral": neutre})
+    return matchs
+
+
+@st.cache_data(ttl=3600)
+def charger_ldc():
+    lignes = []
+    for s in SAISONS_LDC:
+        for essai in range(2):
+            try:
+                texte = urllib.request.urlopen(URL_LDC.format(s), timeout=30).read().decode("utf-8", errors="replace")
+                lignes += lire_fichier_ldc(texte, s)
+                break
+            except Exception:
+                time.sleep(1)
+    if not lignes:
+        return None
+    return pd.DataFrame(lignes).sort_values("Date").reset_index(drop=True)
+
+
+# Résultats corrigés à la main quand une source est en retard ou se trompe
+# (date, équipe 1, équipe 2, buts équipe 1, buts équipe 2)
+CORRECTIONS = [
+    # Finale CAN 2025 : score joué 1-0 pour le Sénégal, rétabli par le TAS le 24/11/2026
+    ("2026-01-18", "Senegal", "Morocco", 1, 0),
+]
+
+
+def appliquer_corrections(df):
+    for date, a, b, ga, gb in CORRECTIONS:
+        d = pd.Timestamp(date)
+        m1 = (df["Date"] == d) & (df["HomeTeam"] == a) & (df["AwayTeam"] == b)
+        m2 = (df["Date"] == d) & (df["HomeTeam"] == b) & (df["AwayTeam"] == a)
+        df.loc[m1, "FTHG"] = ga
+        df.loc[m1, "FTAG"] = gb
+        df.loc[m2, "FTHG"] = gb
+        df.loc[m2, "FTAG"] = ga
+    return df
+
+
+@st.cache_data(ttl=3600)
+def charger_can():
+    try:
+        r = pd.read_csv(URL_INTER)
+    except Exception:
+        return None
+    r["Date"] = pd.to_datetime(r["date"], errors="coerce")
+    r = r.dropna(subset=["Date", "home_score", "away_score"])
+    r = r[r["Date"] >= pd.Timestamp("2016-01-01")].copy()
+    r = r.rename(columns={"home_team": "HomeTeam", "away_team": "AwayTeam",
+                          "home_score": "FTHG", "away_score": "FTAG"})
+    r["neutral"] = r["neutral"].astype(str).str.upper().eq("TRUE")
+    cols = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "neutral", "tournament"]
+    r = r[cols].sort_values("Date").reset_index(drop=True)
+    return appliquer_corrections(r)
+
+
+# ---------- 2. MODÈLES ----------
+@st.cache_data(ttl=3600)
+def ajuster_ligue(hist, date_ref, demi_vie, K, n_iter=30):
+    equipes = sorted(set(hist["HomeTeam"]) | set(hist["AwayTeam"]))
+    idx = {t: i for i, t in enumerate(equipes)}
+    n = len(equipes)
+    h = hist["HomeTeam"].map(idx).values.astype(int)
+    a = hist["AwayTeam"].map(idx).values.astype(int)
+    gh = hist["FTHG"].values.astype(float)
+    ga = hist["FTAG"].values.astype(float)
+    jours = (date_ref - hist["Date"]).dt.days.values.astype(float)
+    w = 0.5 ** (jours / demi_vie)
+
+    att = np.ones(n)
+    dfn = np.ones(n)
+    mu = (w * ga).sum() / w.sum()
+    H = (w * gh).sum() / (w * ga).sum()
+
+    for _ in range(n_iter):
+        num = np.bincount(h, w * gh, n) + np.bincount(a, w * ga, n)
+        den = np.bincount(h, w * mu * H * dfn[a], n) + np.bincount(a, w * mu * dfn[h], n)
+        att = (num + K) / (den + K)
+        num = np.bincount(h, w * ga, n) + np.bincount(a, w * gh, n)
+        den = np.bincount(h, w * mu * att[a], n) + np.bincount(a, w * mu * H * att[h], n)
+        dfn = (num + K) / (den + K)
+        m = dfn.mean()
+        dfn = dfn / m
+        att = att * m
+        H = (w * gh).sum() / (w * mu * att[h] * dfn[a]).sum()
+        mu = (w * ga).sum() / (w * att[a] * dfn[h]).sum()
+
+    return idx, att, dfn, mu, H
+
+
+@st.cache_data(ttl=3600)
+def ajuster_neutre(hist, date_ref, demi_vie, K, n_iter=25):
+    """Même idée, avec gestion du terrain neutre (LDC et CAN)."""
+    equipes = sorted(set(hist["HomeTeam"]) | set(hist["AwayTeam"]))
+    idx = {t: i for i, t in enumerate(equipes)}
+    n = len(equipes)
+    h = hist["HomeTeam"].map(idx).values.astype(int)
+    a = hist["AwayTeam"].map(idx).values.astype(int)
+    gh = hist["FTHG"].values.astype(float)
+    ga = hist["FTAG"].values.astype(float)
+    nn = (~hist["neutral"].values.astype(bool)).astype(float)  # 1 si pas terrain neutre
+    jours = (date_ref - hist["Date"]).dt.days.values.astype(float)
+    w = 0.5 ** (jours / demi_vie)
+
+    att = np.ones(n)
+    dfn = np.ones(n)
+    mu = (w * (gh + ga)).sum() / (2 * w.sum())
+    H = 1.2
+
+    for _ in range(n_iter):
+        Hf = 1 + nn * (H - 1)
+        num = np.bincount(h, w * gh, n) + np.bincount(a, w * ga, n)
+        den = np.bincount(h, w * mu * Hf * dfn[a], n) + np.bincount(a, w * mu * dfn[h], n)
+        att = (num + K) / (den + K)
+        num = np.bincount(h, w * ga, n) + np.bincount(a, w * gh, n)
+        den = np.bincount(h, w * mu * att[a], n) + np.bincount(a, w * mu * Hf * att[h], n)
+        dfn = (num + K) / (den + K)
+        m = dfn.mean()
+        dfn = dfn / m
+        att = att * m
+        base_h = (w * mu * att[h] * dfn[a] * nn).sum()
+        if base_h > 0:
+            H = (w * gh * nn).sum() / base_h
+        Hf = 1 + nn * (H - 1)
+        mu = (w * (gh + ga)).sum() / (w * (Hf * att[h] * dfn[a] + att[a] * dfn[h])).sum()
+
+    return idx, att, dfn, mu, H
+
+
+def poisson(k, lam):
+    return exp(-lam) * lam**k / factorial(k)
+
+
+def buts_attendus(modele, dom, ext, neutre):
+    idx, att, dfn, mu, H = modele
+    ad = att[idx[dom]] if dom in idx else 1.0
+    dd = dfn[idx[dom]] if dom in idx else 1.0
+    ae = att[idx[ext]] if ext in idx else 1.0
+    de = dfn[idx[ext]] if ext in idx else 1.0
+    Hf = 1.0 if neutre else H
+    return mu * Hf * ad * de, mu * ae * dd
+
+
+def repartition(buts_dom, buts_ext):
+    v = n = d = 0.0
+    meilleur_score, meilleure_proba = (0, 0), 0.0
+    for i in range(10):
+        for j in range(10):
+            p = poisson(i, buts_dom) * poisson(j, buts_ext)
+            if i > j:
+                v += p
+            elif i == j:
+                n += p
+            else:
+                d += p
+            if p > meilleure_proba:
+                meilleur_score, meilleure_proba = (i, j), p
+    total = v + n + d
+    return v / total, n / total, d / total, meilleur_score
+
+
+def niveau(p):
+    if p >= 0.75:
+        return "🟢 Très probable"
+    if p >= 0.60:
+        return "🟡 Probable"
+    if p >= 0.45:
+        return "🟠 Incertain"
+    return "🔴 Peu probable"
+
+
+# ---------- 3. CONTEXTE (affiché, pas dans les probabilités) ----------
+def matchs_equipe(df, eq):
+    return df[(df["HomeTeam"] == eq) | (df["AwayTeam"] == eq)]
+
+
+def lire_match(r, eq):
+    est_dom = r.HomeTeam == eq
+    gf = int(r.FTHG if est_dom else r.FTAG)
+    ga = int(r.FTAG if est_dom else r.FTHG)
+    res = "V" if gf > ga else ("N" if gf == ga else "D")
+    return gf, ga, res
+
+
+def forme(df, eq, n=5):
+    m = matchs_equipe(df, eq).tail(n)
+    lettres, pts, gf, ga = [], 0, 0, 0
+    for r in m.itertuples():
+        f, c, res = lire_match(r, eq)
+        lettres.append(res)
+        pts += 3 if res == "V" else (1 if res == "N" else 0)
+        gf += f
+        ga += c
+    return " ".join(lettres), pts, gf, ga, len(m)
+
+
+def stats_lieu(df_s, eq, domicile):
+    m = df_s[df_s["HomeTeam"] == eq] if domicile else df_s[df_s["AwayTeam"] == eq]
+    if len(m) == 0:
+        return None
+    pts, gf, ga = 0, 0, 0
+    for r in m.itertuples():
+        f, c, res = lire_match(r, eq)
+        pts += 3 if res == "V" else (1 if res == "N" else 0)
+        gf += f
+        ga += c
+    return len(m), pts, gf, ga
+
+
+def repos(df, eq, date_ref):
+    m = matchs_equipe(df, eq)
+    if len(m) == 0:
+        return None
+    return (date_ref - m["Date"].max()).days
+
+
+def h2h(df, a, b, n=5):
+    m = df[((df["HomeTeam"] == a) & (df["AwayTeam"] == b)) |
+           ((df["HomeTeam"] == b) & (df["AwayTeam"] == a))].tail(n)
+    va = vb = nul = 0
+    lignes = []
+    for r in m.itertuples():
+        fa, fb, res = lire_match(r, a)
+        if res == "V":
+            va += 1
+        elif res == "D":
+            vb += 1
+        else:
+            nul += 1
+        lignes.append(f"{r.Date:%d/%m/%Y} : {r.HomeTeam} {int(r.FTHG)}-{int(r.FTAG)} {r.AwayTeam}")
+    return va, nul, vb, lignes
+
+
+def classement(df_s):
+    t = {}
+    for r in df_s.itertuples():
+        for eq, f, c in ((r.HomeTeam, r.FTHG, r.FTAG), (r.AwayTeam, r.FTAG, r.FTHG)):
+            s = t.setdefault(eq, {"J": 0, "Pts": 0, "BP": 0, "BC": 0})
+            s["J"] += 1
+            s["BP"] += int(f)
+            s["BC"] += int(c)
+            s["Pts"] += 3 if f > c else (1 if f == c else 0)
+    tab = pd.DataFrame(t).T
+    tab["Diff"] = tab["BP"] - tab["BC"]
+    tab = tab.sort_values(["Pts", "Diff", "BP"], ascending=False)
+    tab.insert(0, "Rang", range(1, len(tab) + 1))
+    return tab
+
+
+# ---------- 4. INTERFACE ----------
+st.set_page_config(page_title="PredictAi", page_icon="⚽")
+st.title("⚽ PredictAi")
+st.caption("Pronostics football par statistiques")
+
+nom_comp = st.selectbox("Compétition", COMPETITIONS)
+est_ligue = nom_comp in CHAMPIONNATS
+
+if est_ligue:
+    df = charger_ligue(CHAMPIONNATS[nom_comp])
+elif nom_comp == NOM_LDC:
+    df = charger_ldc()
+else:
+    df = charger_can()
+
+if df is None or len(df) < 100:
+    st.error("Impossible de charger les données (vérifiez votre connexion internet).")
+    st.stop()
+
+if st.button("🔄 Actualiser les données"):
+    st.cache_data.clear()
+    st.rerun()
+st.caption(
+    f"Données à jour jusqu'au {df['Date'].max():%d/%m/%Y} (dernier match chargé). "
+    "Les données sont rechargées automatiquement au plus toutes les heures."
+)
+
+# Modèle, liste des équipes et avertissements selon la compétition
+if est_ligue:
+    date_ref = pd.Timestamp.today().normalize()
+    modele = ajuster_ligue(df, date_ref, DEMI_VIE, LISSAGE)
+    derniere_saison = df["Saison"].max()
+    df_s = df[df["Saison"] == derniere_saison]
+    equipes = sorted(set(df_s["HomeTeam"]) | set(df_s["AwayTeam"]))
+else:
+    date_ref = df["Date"].max() + pd.Timedelta(days=1)
+    if nom_comp == NOM_LDC:
+        modele = ajuster_neutre(df, date_ref, LDC_DEMI_VIE, LDC_LISSAGE)
+        recentes = sorted(df["Saison"].unique())[-3:]
+        d3 = df[df["Saison"].isin(recentes)]
+        equipes = sorted(set(d3["HomeTeam"]) | set(d3["AwayTeam"]))
+        st.warning(
+            "Fiabilité moins vérifiée que pour les 5 championnats : le modèle a été testé sur 189 matchs "
+            "de LDC (saison 2025-26), sans comparaison avec les bookmakers. "
+            f"Dernier match dans les données : {df['Date'].max():%d/%m/%Y}. "
+            "Un club qui n'a jamais joué la LDC dans ces données est traité comme un club moyen."
+        )
+    else:
+        modele = ajuster_neutre(df, date_ref, CAN_DEMI_VIE, CAN_LISSAGE)
+        d_can = df[df["tournament"].str.contains("African Cup of Nations", case=False, na=False)
+                   & (df["Date"] >= pd.Timestamp("2024-01-01"))]
+        equipes = sorted(set(d_can["HomeTeam"]) | set(d_can["AwayTeam"]))
+        st.warning(
+            "Fiabilité moins vérifiée que pour les 5 championnats : le modèle a été testé sur 100 matchs "
+            "de CAN, sans comparaison avec les bookmakers. Les sélections jouent peu de matchs, donc les "
+            f"estimations sont plus fragiles. Dernier match dans les données : {df['Date'].max():%d/%m/%Y}."
+        )
+
+if len(equipes) < 2:
+    st.error("Pas assez d'équipes disponibles dans les données pour cette compétition.")
+    st.stop()
+
+col1, col2 = st.columns(2)
+dom = col1.selectbox("Équipe 1 (à domicile)" if est_ligue else "Équipe 1", equipes, index=0)
+ext = col2.selectbox("Équipe 2 (à l'extérieur)" if est_ligue else "Équipe 2", equipes, index=1)
+
+neutre = False
+if not est_ligue:
+    neutre = st.checkbox(
+        "Match sur terrain neutre",
+        value=(nom_comp == NOM_CAN),
+        help="Décochez si l'équipe 1 joue vraiment à domicile (pays hôte, par exemple).",
+    )
+
+with st.expander("Ajouter les cotes du bookmaker (optionnel)"):
+    st.caption("Si les 3 cotes sont remplies, elles sont mélangées au modèle (75 % cotes, 25 % modèle). "
+               "Ce mélange a été testé sur les 5 championnats uniquement.")
+    k1, kx, k2 = st.columns(3)
+    cote_1 = k1.number_input("Cote victoire équipe 1", min_value=0.0, value=0.0, step=0.05)
+    cote_x = kx.number_input("Cote nul", min_value=0.0, value=0.0, step=0.05)
+    cote_2 = k2.number_input("Cote victoire équipe 2", min_value=0.0, value=0.0, step=0.05)
+
+if dom == ext:
+    st.warning("Choisissez deux équipes différentes.")
+elif st.button("Calculer le pronostic"):
+    bd, be = buts_attendus(modele, dom, ext, neutre)
+    pv, pn, pd_, score = repartition(bd, be)
+
+    source = "Modèle statistique seul"
+    if cote_1 > 1 and cote_x > 1 and cote_2 > 1:
+        brut = [1 / cote_1, 1 / cote_x, 1 / cote_2]
+        s = sum(brut)
+        pk = [b / s for b in brut]
+        pm = [pv, pn, pd_]
+        pv, pn, pd_ = [PART_COTES * pk[i] + (1 - PART_COTES) * pm[i] for i in range(3)]
+        source = "Mélange cotes du bookmaker + modèle"
+
+    # plus/moins de 1,5 buts (modèle seul)
+    lam = bd + be
+    p_moins = exp(-lam) * (1 + lam)
+    p_plus = 1 - p_moins
+
+    st.subheader(f"{dom} - {ext}")
+    st.caption(f"Source des probabilités : {source}")
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"Victoire {dom}", f"{pv:.0%}")
+    c2.metric("Match nul", f"{pn:.0%}")
+    c3.metric(f"Victoire {ext}", f"{pd_:.0%}")
+
+    st.write(f"Buts attendus : **{bd:.2f}** - **{be:.2f}**")
+    st.write(f"Score le plus probable : **{score[0]} - {score[1]}**")
+
+    st.markdown("### 🎯 Marchés et niveau de confiance")
+    marches = [
+        (f"Victoire {dom} (1)", pv),
+        ("Match nul (X)", pn),
+        (f"Victoire {ext} (2)", pd_),
+        (f"{dom} ou nul (1X)", pv + pn),
+        (f"Nul ou {ext} (X2)", pn + pd_),
+        ("Pas de nul (12)", pv + pd_),
+        ("Plus de 1,5 buts", p_plus),
+        ("Moins de 1,5 but", p_moins),
+    ]
+    tableau = pd.DataFrame({
+        "Marché": [m[0] for m in marches],
+        "Probabilité": [f"{m[1]:.0%}" for m in marches],
+        "Cote équivalente": [f"{1 / m[1]:.2f}" for m in marches],
+        "Niveau": [niveau(m[1]) for m in marches],
+    })
+    st.dataframe(tableau, hide_index=True, width="stretch")
+
+    # ----- Choix de PredictAi -----
+    st.markdown("### 🤖 Choix de PredictAi")
+    meilleur = max(marches, key=lambda m: m[1])
+    st.success(
+        f"**Choix le plus sûr : {meilleur[0]}**  \n"
+        f"Probabilité estimée {meilleur[1]:.0%} | cote équivalente {1 / meilleur[1]:.2f} | {niveau(meilleur[1])}"
+    )
+    meilleur_1x2 = max(marches[:3], key=lambda m: m[1])
+    st.info(
+        f"**Résultat le plus probable : {meilleur_1x2[0]}**  \n"
+        f"Probabilité estimée {meilleur_1x2[1]:.0%} | cote équivalente {1 / meilleur_1x2[1]:.2f} | {niveau(meilleur_1x2[1])}"
+    )
+    st.caption(
+        "Le choix le plus sûr est le marché le plus probable, souvent un marché large (1X, X2, plus de 1,5 buts) "
+        "dont la cote est faible. Estimations statistiques : ce n'est ni un conseil de pari ni une garantie de résultat."
+    )
+
+    st.markdown("---")
+    st.subheader("📊 Contexte des équipes")
+
+    colA, colB = st.columns(2)
+    for col, eq, est_dom in ((colA, dom, True), (colB, ext, False)):
+        with col:
+            st.markdown(f"**{eq}**")
+            lettres, pts, gf, ga, nb = forme(df, eq)
+            if nb == 0:
+                st.write("Aucun match dans les données.")
+                continue
+            st.write(f"Forme ({nb} derniers) : **{lettres}** ({pts} pts)")
+            st.write(f"Buts marqués/encaissés : **{gf} / {ga}**")
+            if est_ligue:
+                sl = stats_lieu(df_s, eq, est_dom)
+                lieu = "à domicile" if est_dom else "à l'extérieur"
+                if sl:
+                    st.write(f"Cette saison {lieu} : **{sl[0]} matchs, {sl[1]} pts, {sl[2]} buts pour, {sl[3]} contre**")
+                r = repos(df, eq, date_ref)
+                if r is not None:
+                    st.write(f"Dernier match joué il y a **{r} jours**")
+            else:
+                st.write(f"Matchs dans les données : **{len(matchs_equipe(df, eq))}**")
+
+    va, nul, vb, lignes = h2h(df, dom, ext)
+    st.markdown(f"**Confrontations directes (5 dernières)** : {dom} {va} V, {nul} N, {vb} V {ext}")
+    for l in lignes:
+        st.write("• " + l)
+
+    if est_ligue:
+        st.markdown("**Classement de la saison**")
+        tab = classement(df_s)
+        st.dataframe(tab.loc[[dom, ext]], width="stretch")
+        with st.expander("Voir le classement complet"):
+            st.dataframe(tab, width="stretch")
+
+    st.caption(
+        f"Basé sur {len(df)} matchs. "
+        "Estimations statistiques, aucune garantie de résultat."
+    )
