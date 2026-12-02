@@ -406,6 +406,56 @@ def tableau_du_jour():
     return resultats
 
 
+@st.cache_data(ttl=3600)
+def historique(df, nb=40):
+    """Rejoue PredictAi sur les nb derniers matchs, avec les seules données connues avant chaque match."""
+    lignes = []
+    bilan = {"nb_matchs": 0, "tres": 0, "tres_ok": 0, "choix": 0, "choix_ok": 0}
+    for i in range(len(df) - nb, len(df)):
+        ligne = df.iloc[i]
+        hist = df.iloc[:i]
+        dom, ext = ligne["HomeTeam"], ligne["AwayTeam"]
+        connus = set(hist["HomeTeam"]) | set(hist["AwayTeam"])
+        if dom not in connus or ext not in connus:
+            continue
+        modele = ajuster_ligue(hist, ligne["Date"], DEMI_VIE, LISSAGE)
+        bd, be = buts_attendus(modele, dom, ext, False)
+        pv, pn, pd_, _ = repartition(bd, be)
+        lam = bd + be
+        p_moins = exp(-lam) * (1 + lam)
+        gh, ga = int(ligne["FTHG"]), int(ligne["FTAG"])
+        total = gh + ga
+        marches = [
+            ("1", pv, gh > ga),
+            ("X", pn, gh == ga),
+            ("2", pd_, gh < ga),
+            ("1X", pv + pn, gh >= ga),
+            ("X2", pn + pd_, gh <= ga),
+            ("12", pv + pd_, gh != ga),
+            ("Plus de 1,5 buts", 1 - p_moins, total >= 2),
+            ("Moins de 1,5 but", p_moins, total <= 1),
+        ]
+        meilleur = max(marches, key=lambda m: m[1])
+        bilan["nb_matchs"] += 1
+        bilan["choix"] += 1
+        bilan["choix_ok"] += int(meilleur[2])
+        tres = [m for m in marches if m[1] >= 0.75]
+        for m in tres:
+            bilan["tres"] += 1
+            bilan["tres_ok"] += int(m[2])
+        if tres:
+            texte = " · ".join(f"{m[0]} ({m[1]:.0%}) {'✅' if m[2] else '❌'}" for m in tres)
+        else:
+            texte = "aucun marché très probable"
+        lignes.append({
+            "Date": f"{ligne['Date']:%d/%m/%Y}",
+            "Match": f"{dom} - {ext}",
+            "Score": f"{gh}-{ga}",
+            "Marchés très probables (✅ réussi, ❌ raté)": texte,
+        })
+    return lignes[::-1], bilan
+
+
 # ---------- 4. INTERFACE ----------
 st.set_page_config(page_title="PredictAi", page_icon="⚽")
 st.title("⚽ PredictAi")
@@ -435,6 +485,35 @@ st.caption(
     "Heures indiquées par la source. La source ne dit pas si un match est commencé ou terminé. "
     "Ligue des champions et CAN : pas de calendrier disponible pour l'instant."
 )
+
+st.subheader("📜 Historique de PredictAi")
+nom_h = st.selectbox("Historique : choisir un championnat", list(CHAMPIONNATS.keys()), key="hist_champ")
+if st.checkbox("Afficher l'historique des 40 derniers matchs", key="hist_voir"):
+    df_h = charger_ligue(CHAMPIONNATS[nom_h])
+    if df_h is None or len(df_h) < 300:
+        st.caption("Données indisponibles pour le moment.")
+    else:
+        with st.spinner("Calcul de l'historique..."):
+            lignes_h, bilan = historique(df_h)
+        if bilan["nb_matchs"] == 0:
+            st.caption("Pas assez de matchs pour afficher l'historique.")
+        else:
+            h1, h2 = st.columns(2)
+            h1.metric(
+                "Marchés « très probables » réussis",
+                f"{bilan['tres_ok']} / {bilan['tres']} ({bilan['tres_ok'] / max(bilan['tres'], 1):.0%})",
+            )
+            h2.metric(
+                "« Choix le plus sûr » réussi",
+                f"{bilan['choix_ok']} / {bilan['choix']} ({bilan['choix_ok'] / max(bilan['choix'], 1):.0%})",
+            )
+            st.dataframe(pd.DataFrame(lignes_h), hide_index=True, width="stretch")
+            st.caption(
+                "Simulation rétroactive : chaque pronostic a été recalculé après coup, avec les seules données "
+                "connues avant le match. Ce ne sont pas des pronostics publiés à l'avance. "
+                "Réussir souvent n'est pas synonyme de gain : les marchés très probables ont des cotes faibles. "
+                "Estimations statistiques, aucune garantie."
+            )
 
 nom_comp = st.selectbox("Compétition", COMPETITIONS)
 est_ligue = nom_comp in CHAMPIONNATS
