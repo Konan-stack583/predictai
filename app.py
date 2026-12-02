@@ -347,6 +347,65 @@ def classement(df_s):
     return tab
 
 
+@st.cache_data(ttl=1800)
+def charger_fixtures():
+    """Matchs à venir publiés par football-data.co.uk (quelques jours seulement)."""
+    try:
+        f = pd.read_csv("https://www.football-data.co.uk/fixtures.csv", encoding="utf-8-sig")
+    except Exception:
+        return None
+    f.columns = [c.strip().replace("ï»¿", "").replace("\ufeff", "") for c in f.columns]
+    f["Date"] = pd.to_datetime(f["Date"], dayfirst=True, format="mixed", errors="coerce")
+    f = f.dropna(subset=["Date", "HomeTeam", "AwayTeam"])
+    return f[["Div", "Date", "Time", "HomeTeam", "AwayTeam"]].reset_index(drop=True)
+
+
+def tableau_du_jour():
+    """Pronostics des matchs du jour pour nos championnats (None si la source est indisponible)."""
+    fx = charger_fixtures()
+    if fx is None:
+        return None
+    aujourdhui = pd.Timestamp.today().normalize()
+    fx = fx[fx["Date"] == aujourdhui]
+    resultats = []
+    for nom, code in CHAMPIONNATS.items():
+        m = fx[fx["Div"] == code].sort_values("Time")
+        if len(m) == 0:
+            continue
+        df_l = charger_ligue(code)
+        if df_l is None or len(df_l) < 100:
+            continue
+        modele = ajuster_ligue(df_l, aujourdhui, DEMI_VIE, LISSAGE)
+        lignes = []
+        for r in m.itertuples():
+            bd, be = buts_attendus(modele, r.HomeTeam, r.AwayTeam, False)
+            pv, pn, pd_, _ = repartition(bd, be)
+            lam = bd + be
+            p_moins = exp(-lam) * (1 + lam)
+            marches = [
+                (f"Victoire {r.HomeTeam} (1)", pv),
+                ("Nul (X)", pn),
+                (f"Victoire {r.AwayTeam} (2)", pd_),
+                (f"{r.HomeTeam} ou nul (1X)", pv + pn),
+                (f"Nul ou {r.AwayTeam} (X2)", pn + pd_),
+                ("Pas de nul (12)", pv + pd_),
+                ("Plus de 1,5 buts", 1 - p_moins),
+                ("Moins de 1,5 but", p_moins),
+            ]
+            meilleur = max(marches, key=lambda x: x[1])
+            lignes.append({
+                "Heure": r.Time if pd.notna(r.Time) else "",
+                "Match": f"{r.HomeTeam} - {r.AwayTeam}",
+                "1": f"{pv:.0%}",
+                "X": f"{pn:.0%}",
+                "2": f"{pd_:.0%}",
+                "Choix le plus sûr": f"{meilleur[0]} ({meilleur[1]:.0%})",
+                "Niveau": niveau(meilleur[1]),
+            })
+        resultats.append((nom, pd.DataFrame(lignes)))
+    return resultats
+
+
 # ---------- 4. INTERFACE ----------
 st.set_page_config(page_title="PredictAi", page_icon="⚽")
 st.title("⚽ PredictAi")
@@ -356,6 +415,25 @@ st.info(
     "Les probabilités sont des estimations, aucun résultat n'est garanti, et ce n'est pas un conseil de pari. "
     "Réservé aux personnes majeures. Les jeux d'argent comportent des risques (perte d'argent, dépendance) : "
     "ne misez jamais plus que ce que vous pouvez perdre."
+)
+
+st.subheader("📅 Matchs du jour")
+with st.spinner("Calcul des matchs du jour..."):
+    try:
+        du_jour = tableau_du_jour()
+    except Exception:
+        du_jour = None
+if du_jour is None:
+    st.caption("Liste des matchs du jour indisponible pour le moment.")
+elif len(du_jour) == 0:
+    st.caption("Aucun match du jour dans la source pour nos championnats.")
+else:
+    for nom_j, tab_j in du_jour:
+        st.markdown(f"**{nom_j}**")
+        st.dataframe(tab_j, hide_index=True, width="stretch")
+st.caption(
+    "Heures indiquées par la source. La source ne dit pas si un match est commencé ou terminé. "
+    "Ligue des champions et CAN : pas de calendrier disponible pour l'instant."
 )
 
 nom_comp = st.selectbox("Compétition", COMPETITIONS)
