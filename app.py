@@ -1,5 +1,9 @@
+import difflib
+import json
+import os
 import re
 import time
+import unicodedata
 import urllib.request
 import numpy as np
 import pandas as pd
@@ -40,7 +44,7 @@ RE_SCORE = re.compile(r"(\d+)-(\d+)")
 
 # ---------- 1. DONNÉES ----------
 @st.cache_data(ttl=3600)
-def charger_ligue(code):
+def charger_ligue_base(code):
     morceaux = []
     for s in SAISONS:
         url = f"https://www.football-data.co.uk/mmz4281/{s}/{code}.csv"
@@ -362,11 +366,10 @@ def charger_fixtures():
 
 def tableau_du_jour():
     """Pronostics des matchs du jour pour nos championnats (None si la source est indisponible)."""
-    fx = charger_fixtures()
+    fx = fixtures_du_jour()
     if fx is None:
         return None
     aujourdhui = pd.Timestamp.today().normalize()
-    fx = fx[fx["Date"] == aujourdhui]
     resultats = []
     for nom, code in CHAMPIONNATS.items():
         m = fx[fx["Div"] == code].sort_values("Time")
@@ -456,6 +459,164 @@ def historique(df, nb=40):
     return lignes[::-1], bilan
 
 
+# ---------- SOURCE API-FOOTBALL (matchs du jour et résultats de la veille) ----------
+IDS_LIGUES = {61: "F1", 39: "E0", 140: "SP1", 135: "I1", 78: "D1"}
+NON_RECONNUES = []
+MOTS_VIDES = {"fc", "afc", "sc", "cf", "ac", "as", "sk", "fk", "cd", "ud", "rcd", "sv", "vfl", "vfb",
+              "tsg", "fsv", "ssc", "ogc", "rc", "us", "club", "de"}
+ALIAS = {
+    "paris saint germain": "Paris SG", "bayern munchen": "Bayern Munich", "bayern munich": "Bayern Munich",
+    "manchester city": "Man City", "manchester united": "Man United", "nottingham forest": "Nott'm Forest",
+    "newcastle united": "Newcastle", "hull city": "Hull", "ipswich town": "Ipswich",
+    "coventry city": "Coventry", "leeds united": "Leeds", "tottenham hotspur": "Tottenham",
+    "brighton hove albion": "Brighton", "west ham united": "West Ham", "wolverhampton wanderers": "Wolves",
+    "atletico madrid": "Ath Madrid", "athletic": "Ath Bilbao", "athletic bilbao": "Ath Bilbao",
+    "real sociedad": "Sociedad", "espanyol": "Espanol", "rayo vallecano": "Vallecano",
+    "real betis": "Betis", "celta vigo": "Celta", "deportivo alaves": "Alaves",
+    "deportivo la coruna": "La Coruna", "real oviedo": "Oviedo", "racing santander": "Santander",
+    "real valladolid": "Valladolid", "internazionale": "Inter", "hellas verona": "Verona",
+    "borussia dortmund": "Dortmund", "bayer leverkusen": "Leverkusen",
+    "borussia monchengladbach": "M'gladbach", "eintracht frankfurt": "Ein Frankfurt",
+    "hamburger": "Hamburg", "olympique marseille": "Marseille", "olympique lyonnais": "Lyon",
+    "stade rennais": "Rennes", "stade brestois": "Brest",
+}
+
+
+def normaliser(nom):
+    s = unicodedata.normalize("NFKD", str(nom)).encode("ascii", "ignore").decode("ascii").lower()
+    s = re.sub(r"[^a-z0-9 ]", " ", s)
+    return " ".join(m for m in s.split() if m not in MOTS_VIDES and not m.isdigit())
+
+
+def rapprocher(nom_api, noms_connus):
+    """Retrouve le nom utilisé dans nos données pour une équipe de l'API (None si introuvable)."""
+    n = normaliser(nom_api)
+    cible = ALIAS.get(n)
+    if cible and cible in noms_connus:
+        return cible
+    index = {normaliser(x): x for x in noms_connus}
+    if n in index:
+        return index[n]
+    mots = set(n.split())
+    candidats = [x for k, x in index.items() if mots and (set(k.split()) <= mots or mots <= set(k.split()))]
+    if len(candidats) == 1:
+        return candidats[0]
+    proches = difflib.get_close_matches(n, list(index), n=1, cutoff=0.8)
+    return index[proches[0]] if proches else None
+
+
+def cle_api():
+    try:
+        cle = st.secrets["APIFOOTBALL_KEY"]
+    except Exception:
+        cle = os.environ.get("APIFOOTBALL_KEY", "")
+    return str(cle).strip()
+
+
+def _appel_matchs(jour_iso):
+    """Tous les matchs de nos 5 championnats pour une date (1 requête). None si indisponible."""
+    cle = cle_api()
+    if not cle:
+        return None
+    try:
+        req = urllib.request.Request("https://v3.football.api-sports.io/fixtures?date=" + jour_iso,
+                                     headers={"x-apisports-key": cle})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            corps = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+    if corps.get("errors"):
+        return None
+    lignes = []
+    for l in corps.get("response", []):
+        lid = l["league"]["id"]
+        if lid not in IDS_LIGUES:
+            continue
+        g = l.get("goals") or {}
+        lignes.append({"Div": IDS_LIGUES[lid], "DateHeure": l["fixture"]["date"],
+                       "Statut": l["fixture"]["status"]["short"],
+                       "Dom": l["teams"]["home"]["name"], "Ext": l["teams"]["away"]["name"],
+                       "BD": g.get("home"), "BE": g.get("away")})
+    return lignes
+
+
+@st.cache_data(ttl=1800)
+def matchs_api_aujourdhui(jour_iso):
+    return _appel_matchs(jour_iso)
+
+
+@st.cache_data(ttl=21600)
+def matchs_api_hier(jour_iso):
+    return _appel_matchs(jour_iso)
+
+
+def resultats_recents(code, df_base):
+    """Matchs terminés hier et aujourd'hui (API), absents des fichiers de football-data.co.uk."""
+    noms = set(df_base["HomeTeam"]) | set(df_base["AwayTeam"])
+    saison = df_base["Saison"].max()
+    deja = set(zip(df_base.loc[df_base["Saison"] == saison, "HomeTeam"],
+                   df_base.loc[df_base["Saison"] == saison, "AwayTeam"]))
+    lignes = []
+    for decalage, fonction in ((1, matchs_api_hier), (0, matchs_api_aujourdhui)):
+        jour = pd.Timestamp.today().normalize() - pd.Timedelta(days=decalage)
+        api = fonction(jour.strftime("%Y-%m-%d"))
+        for m in api or []:
+            if m["Div"] != code or m["Statut"] not in ("FT", "AET", "PEN") or m["BD"] is None or m["BE"] is None:
+                continue
+            h, a = rapprocher(m["Dom"], noms), rapprocher(m["Ext"], noms)
+            if h is None or a is None or (h, a) in deja:
+                continue
+            deja.add((h, a))
+            lignes.append({"Date": pd.Timestamp(m["DateHeure"][:10]), "HomeTeam": h, "AwayTeam": a,
+                           "FTHG": m["BD"], "FTAG": m["BE"], "Saison": saison, "neutral": False})
+    return pd.DataFrame(lignes) if lignes else None
+
+
+def charger_ligue(code):
+    """Fichiers de football-data.co.uk, complétés par les résultats récents d'API-Football."""
+    df = charger_ligue_base(code)
+    if df is None:
+        return None
+    sup = resultats_recents(code, df)
+    if sup is not None:
+        df = pd.concat([df, sup], ignore_index=True).sort_values("Date").reset_index(drop=True)
+    return df
+
+
+def fixtures_du_jour():
+    """Matchs du jour : API-Football si disponible, sinon le fichier de football-data.co.uk."""
+    aujourdhui = pd.Timestamp.today().normalize()
+    api = matchs_api_aujourdhui(aujourdhui.strftime("%Y-%m-%d"))
+    if api is None:
+        fx = charger_fixtures()
+        if fx is None:
+            return None
+        return fx[fx["Date"] == aujourdhui]
+    NON_RECONNUES.clear()
+    noms = {}
+    lignes = []
+    for m in api:
+        if m["Statut"] in ("PST", "CANC", "ABD", "AWD", "WO"):
+            continue
+        code = m["Div"]
+        if code not in noms:
+            d = charger_ligue_base(code)
+            noms[code] = set() if d is None else set(d["HomeTeam"]) | set(d["AwayTeam"])
+        h, a = rapprocher(m["Dom"], noms[code]), rapprocher(m["Ext"], noms[code])
+        if h is None or a is None:
+            NON_RECONNUES.extend(n for n, r in ((m["Dom"], h), (m["Ext"], a)) if r is None)
+            continue
+        hh = m["DateHeure"][11:16]
+        if m["Statut"] in ("FT", "AET", "PEN"):
+            heure = f"{hh} · terminé {m['BD']}-{m['BE']}"
+        elif m["Statut"] in ("NS", "TBD"):
+            heure = hh
+        else:
+            heure = f"{hh} · en cours"
+        lignes.append({"Div": code, "Date": aujourdhui, "Time": heure, "HomeTeam": h, "AwayTeam": a})
+    return pd.DataFrame(lignes, columns=["Div", "Date", "Time", "HomeTeam", "AwayTeam"])
+
+
 # ---------- 4. INTERFACE ----------
 st.set_page_config(page_title="PredictAi", page_icon="⚽")
 st.title("⚽ PredictAi")
@@ -482,9 +643,11 @@ else:
         st.markdown(f"**{nom_j}**")
         st.dataframe(tab_j, hide_index=True, width="stretch")
 st.caption(
-    "Heures indiquées par la source. La source ne dit pas si un match est commencé ou terminé. "
-    "Ligue des champions et CAN : pas de calendrier disponible pour l'instant."
+    "Matchs fournis par API-Football (à défaut, par football-data.co.uk). Heures GMT. "
+    "Ligue des champions et CAN : pas de calendrier pour l'instant."
 )
+if NON_RECONNUES:
+    st.caption("Équipes non reconnues (matchs ignorés) : " + ", ".join(sorted(set(NON_RECONNUES))))
 
 st.subheader("📜 Historique de PredictAi")
 nom_h = st.selectbox("Historique : choisir un championnat", list(CHAMPIONNATS.keys()), key="hist_champ")
