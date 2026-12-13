@@ -396,6 +396,9 @@ def tableau_du_jour():
                 ("Moins de 1,5 but", p_moins),
             ]
             meilleur = max(marches, key=lambda x: x[1])
+            if "·" not in str(r.Time):
+                CANDIDATS_JOUR.append({"comp": nom, "heure": r.Time if pd.notna(r.Time) else "",
+                                       "match": f"{r.HomeTeam} - {r.AwayTeam}", "marche": meilleur[0], "p": meilleur[1]})
             lignes.append({
                 "Heure": r.Time if pd.notna(r.Time) else "",
                 "Match": f"{r.HomeTeam} - {r.AwayTeam}",
@@ -513,20 +516,37 @@ def cle_api():
     return str(cle).strip()
 
 
+class ErreurApi(Exception):
+    pass
+
+
+ERREURS_API = []
+SOURCE_JOUR = ["inconnue"]
+
+
+def lire_api(fonction, jour_iso):
+    """Appelle l'API sans jamais faire planter l'appli ; mémorise la raison d'un échec."""
+    try:
+        return fonction(jour_iso)
+    except Exception as e:
+        ERREURS_API.append(f"{jour_iso} : {e}")
+        return None
+
+
 def _appel_matchs(jour_iso):
     """Tous les matchs de nos 5 championnats pour une date (1 requête). None si indisponible."""
     cle = cle_api()
     if not cle:
-        return None
+        raise ErreurApi("clé API absente (secret APIFOOTBALL_KEY introuvable)")
     try:
         req = urllib.request.Request("https://v3.football.api-sports.io/fixtures?date=" + jour_iso,
-                                     headers={"x-apisports-key": cle})
+                                     headers={"x-apisports-key": cle, "User-Agent": "Mozilla/5.0 (PredictAi)"})
         with urllib.request.urlopen(req, timeout=30) as r:
             corps = json.loads(r.read().decode("utf-8"))
-    except Exception:
-        return None
+    except Exception as e:
+        raise ErreurApi(f"appel impossible ({e})")
     if corps.get("errors"):
-        return None
+        raise ErreurApi(f"réponse de l'API : {corps.get('errors')}")
     lignes = []
     for l in corps.get("response", []):
         lid = l["league"]["id"]
@@ -559,7 +579,7 @@ def resultats_recents(code, df_base):
     lignes = []
     for decalage, fonction in ((1, matchs_api_hier), (0, matchs_api_aujourdhui)):
         jour = pd.Timestamp.today().normalize() - pd.Timedelta(days=decalage)
-        api = fonction(jour.strftime("%Y-%m-%d"))
+        api = lire_api(fonction, jour.strftime("%Y-%m-%d"))
         for m in api or []:
             if m["Div"] != code or m["Statut"] not in ("FT", "AET", "PEN") or m["BD"] is None or m["BE"] is None:
                 continue
@@ -586,7 +606,8 @@ def charger_ligue(code):
 def fixtures_du_jour():
     """Matchs du jour : API-Football si disponible, sinon le fichier de football-data.co.uk."""
     aujourdhui = pd.Timestamp.today().normalize()
-    api = matchs_api_aujourdhui(aujourdhui.strftime("%Y-%m-%d"))
+    api = lire_api(matchs_api_aujourdhui, aujourdhui.strftime("%Y-%m-%d"))
+    SOURCE_JOUR[0] = "football-data.co.uk (repli)" if api is None else "API-Football"
     if api is None:
         fx = charger_fixtures()
         if fx is None:
@@ -615,6 +636,32 @@ def fixtures_du_jour():
             heure = f"{hh} · en cours"
         lignes.append({"Div": code, "Date": aujourdhui, "Time": heure, "HomeTeam": h, "AwayTeam": a})
     return pd.DataFrame(lignes, columns=["Div", "Date", "Time", "HomeTeam", "AwayTeam"])
+
+
+CANDIDATS_JOUR = []
+SEUIL_JAMBE = 0.75    # un événement n'entre dans un combiné que s'il est « très probable »
+PLAFOND_COTE = 2.0    # cote équivalente cumulée maximale
+
+
+def construire_combines(candidats, plafond=PLAFOND_COTE, seuil=SEUIL_JAMBE, nb=3):
+    """Combine les événements les plus sûrs de matchs différents, tant que la cote cumulée reste <= plafond."""
+    cands = sorted((c for c in candidats if c["p"] >= seuil), key=lambda c: -c["p"])
+    combines = []
+    for debut in range(len(cands)):
+        if len(combines) >= nb:
+            break
+        combo, cote = [], 1.0
+        for c in cands[debut:]:
+            nouvelle = cote / c["p"]
+            if nouvelle <= plafond + 1e-9:
+                combo.append(c)
+                cote = nouvelle
+        if len(combo) >= 2:
+            proba = 1.0
+            for c in combo:
+                proba *= c["p"]
+            combines.append({"legs": combo, "cote": cote, "p": proba})
+    return combines
 
 
 # ---------- 4. INTERFACE ----------
@@ -646,8 +693,42 @@ st.caption(
     "Matchs fournis par API-Football (à défaut, par football-data.co.uk). Heures GMT. "
     "Ligue des champions et CAN : pas de calendrier pour l'instant."
 )
+st.subheader("🎯 Combinés du jour (cote équivalente ≤ 2,00)")
+combines_jour = construire_combines(CANDIDATS_JOUR)
+if not combines_jour:
+    st.caption(
+        "Pas assez d'événements « très probables » (75 % et plus) dans des matchs à venir aujourd'hui "
+        "pour former un combiné."
+    )
+for k_c, comb in enumerate(combines_jour, 1):
+    st.markdown(
+        f"**Combiné {k_c}** : cote équivalente **{comb['cote']:.2f}** | "
+        f"probabilité estimée que tout se réalise : **{comb['p']:.0%}**"
+    )
+    st.dataframe(
+        pd.DataFrame([
+            {"Heure": c["heure"], "Compétition": c["comp"], "Match": c["match"], "Événement": c["marche"],
+             "Probabilité": f"{c['p']:.0%}", "Cote équivalente": f"{1 / c['p']:.2f}"}
+            for c in comb["legs"]
+        ]),
+        hide_index=True, width="stretch",
+    )
+st.caption(
+    "Un événement par match, choisi parmi les plus probables. La cote équivalente est calculée par le modèle "
+    "(1 divisé par la probabilité, sans marge) : ce n'est pas une cote de bookmaker, qui serait plus basse. "
+    "Un combiné est raté dès qu'un seul événement échoue : plus il y a d'événements, plus le risque grandit. "
+    "Estimations statistiques, ni conseil de pari ni garantie. Réservé aux personnes majeures."
+)
 if NON_RECONNUES:
     st.caption("Équipes non reconnues (matchs ignorés) : " + ", ".join(sorted(set(NON_RECONNUES))))
+with st.expander("🔧 Diagnostic des données"):
+    st.write(f"Source des matchs du jour : **{SOURCE_JOUR[0]}**")
+    st.write(f"Clé API-Football détectée : **{'oui' if cle_api() else 'non'}** (longueur : {len(cle_api())})")
+    if ERREURS_API:
+        for e_api in sorted(set(ERREURS_API)):
+            st.write("• " + e_api)
+    else:
+        st.write("Aucune erreur d'API sur ce chargement.")
 
 st.subheader("📜 Historique de PredictAi")
 nom_h = st.selectbox("Historique : choisir un championnat", list(CHAMPIONNATS.keys()), key="hist_champ")
@@ -695,10 +776,16 @@ if df is None or len(df) < 100:
 if st.button("🔄 Actualiser les données"):
     st.cache_data.clear()
     st.rerun()
+dernier_match = df["Date"].max()
 st.caption(
-    f"Données à jour jusqu'au {df['Date'].max():%d/%m/%Y} (dernier match chargé). "
-    "Les données sont rechargées automatiquement au plus toutes les heures."
+    f"Dernier match enregistré : {dernier_match:%d/%m/%Y}. "
+    "Les données sont consultées automatiquement au plus toutes les heures."
 )
+if est_ligue and (pd.Timestamp.today().normalize() - dernier_match).days > 2:
+    st.warning(
+        "Des matchs récents peuvent manquer (source des résultats en retard, ou trêve du championnat). "
+        "Les pronostics restent calculés sur les données disponibles."
+    )
 
 # Modèle, liste des équipes et avertissements selon la compétition
 if est_ligue:
