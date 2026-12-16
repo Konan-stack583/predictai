@@ -664,6 +664,42 @@ def construire_combines(candidats, plafond=PLAFOND_COTE, seuil=SEUIL_JAMBE, nb=3
     return combines
 
 
+MAX_RISQUE = 8   # au-delà, le coupon risqué est signalé comme très long
+
+
+def construire_coupons_fenetre(candidats, bas=2.0, haut=2.5, seuil=0.75, nb=3, max_jambes=6):
+    """Coupons dont la cote équivalente cumulée est comprise entre `bas` et `haut` (les plus probables d'abord)."""
+    from itertools import combinations
+    cands = sorted((c for c in candidats if c["p"] >= seuil), key=lambda c: -c["p"])[:14]
+    trouves = []
+    for taille in range(2, min(max_jambes, len(cands)) + 1):
+        for sous in combinations(range(len(cands)), taille):
+            cote = 1.0
+            for i in sous:
+                cote /= cands[i]["p"]
+            if bas - 1e-9 <= cote <= haut + 1e-9:
+                trouves.append((round(cote, 2), taille, -min(cands[i]["p"] for i in sous), sous, cote))
+    trouves.sort()  # cote la plus basse de la fenêtre (donc la plus probable), puis moins d'événements
+    coupons, choisis = [], []
+    for _, _, _, sous, cote in trouves:
+        s = set(sous)
+        if any(len(s & d) > len(s) // 2 for d in choisis):
+            continue  # trop proche d'un coupon déjà retenu
+        choisis.append(s)
+        coupons.append({"legs": [cands[i] for i in sous], "cote": cote, "p": 1.0 / cote})
+        if len(coupons) >= nb:
+            break
+    return coupons
+
+
+def tableau_coupon(legs):
+    return pd.DataFrame([
+        {"Heure": c["heure"], "Compétition": c["comp"], "Match": c["match"], "Événement": c["marche"],
+         "Probabilité": f"{c['p']:.0%}", "Cote équivalente": f"{1 / c['p']:.2f}"}
+        for c in legs
+    ])
+
+
 # ---------- 4. INTERFACE ----------
 st.set_page_config(page_title="PredictAi", page_icon="⚽")
 st.title("⚽ PredictAi")
@@ -693,32 +729,61 @@ st.caption(
     "Matchs fournis par API-Football (à défaut, par football-data.co.uk). Heures GMT. "
     "Ligue des champions et CAN : pas de calendrier pour l'instant."
 )
-st.subheader("🎯 Combinés du jour (cote équivalente ≤ 2,00)")
-combines_jour = construire_combines(CANDIDATS_JOUR)
-if not combines_jour:
+st.subheader("🎯 Coupons du jour (cote équivalente de 2,00 à 2,50)")
+coupons_cote2 = construire_coupons_fenetre(CANDIDATS_JOUR)
+if not coupons_cote2:
     st.caption(
         "Pas assez d'événements « très probables » (75 % et plus) dans des matchs à venir aujourd'hui "
-        "pour former un combiné."
+        "pour former un coupon de cote équivalente 2,00 à 2,50."
     )
-for k_c, comb in enumerate(combines_jour, 1):
+for k_c, comb in enumerate(coupons_cote2, 1):
     st.markdown(
-        f"**Combiné {k_c}** : cote équivalente **{comb['cote']:.2f}** | "
+        f"**Coupon {k_c}** : cote équivalente **{comb['cote']:.2f}** | "
         f"probabilité estimée que tout se réalise : **{comb['p']:.0%}**"
     )
-    st.dataframe(
-        pd.DataFrame([
-            {"Heure": c["heure"], "Compétition": c["comp"], "Match": c["match"], "Événement": c["marche"],
-             "Probabilité": f"{c['p']:.0%}", "Cote équivalente": f"{1 / c['p']:.2f}"}
-            for c in comb["legs"]
-        ]),
-        hide_index=True, width="stretch",
-    )
+    st.dataframe(tableau_coupon(comb["legs"]), hide_index=True, width="stretch")
 st.caption(
     "Un événement par match, choisi parmi les plus probables. La cote équivalente est calculée par le modèle "
     "(1 divisé par la probabilité, sans marge) : ce n'est pas une cote de bookmaker, qui serait plus basse. "
-    "Un combiné est raté dès qu'un seul événement échoue : plus il y a d'événements, plus le risque grandit. "
-    "Estimations statistiques, ni conseil de pari ni garantie. Réservé aux personnes majeures."
+    "Une cote de 2,00 à 2,50 correspond à 40 à 50 % de chances que tout se réalise. "
+    "Un coupon est raté dès qu'un seul événement échoue. Estimations statistiques, ni conseil de pari ni garantie."
 )
+
+st.subheader("⚠️ Coupons risqués")
+st.warning(
+    "Ces deux coupons sont **risqués** : ils réunissent tous les événements retenus, donc la probabilité que "
+    "tout se réalise peut être faible (elle est affichée pour chacun). Un seul événement raté fait perdre tout le coupon. "
+    "**Jouez de manière responsable** : ne misez jamais plus que ce que vous pouvez vous permettre de perdre, "
+    "ne cherchez pas à vous refaire après une perte, et faites une pause si le jeu cesse d'être un plaisir. "
+    "Réservé aux personnes majeures. PredictAi ne prend aucun pari et ne garantit aucun résultat."
+)
+tries = sorted((c for c in CANDIDATS_JOUR if c["p"] >= 0.75), key=lambda c: -c["p"])
+probables = sorted((c for c in CANDIDATS_JOUR if c["p"] >= 0.60), key=lambda c: -c["p"])
+risques = []
+if len(tries) >= 2:
+    risques.append(("Tous les événements très probables (75 % et plus)", tries))
+if len(probables) >= 2 and {c["match"] for c in probables} != {c["match"] for c in tries}:
+    risques.append(("Événements très probables et probables (60 % et plus)", probables))
+if not risques:
+    st.caption("Pas assez d'événements probables dans des matchs à venir aujourd'hui pour former ces coupons.")
+for titre_r, legs_r in risques:
+    cote_r, proba_r = 1.0, 1.0
+    for c in legs_r:
+        cote_r /= c["p"]
+        proba_r *= c["p"]
+    un_sur = 1 / proba_r
+    un_sur_txt = f"{un_sur:.1f}".replace(".", ",") if un_sur < 10 else f"{un_sur:.0f}"
+    proba_txt = "moins de 0,1 %" if proba_r < 0.001 else f"{proba_r:.1%}".replace(".", ",").replace("%", " %")
+    st.markdown(
+        f"**{titre_r}** : {len(legs_r)} événements | cote équivalente **{cote_r:.2f}** | "
+        f"probabilité estimée que tout se réalise : **{proba_txt}** (environ 1 chance sur {un_sur_txt})"
+    )
+    if len(legs_r) > MAX_RISQUE:
+        st.caption(
+            f"Ce coupon réunit {len(legs_r)} événements : il est très long, et la probabilité "
+            "que tous se réalisent est très faible."
+        )
+    st.dataframe(tableau_coupon(legs_r), hide_index=True, width="stretch")
 if NON_RECONNUES:
     st.caption("Équipes non reconnues (matchs ignorés) : " + ", ".join(sorted(set(NON_RECONNUES))))
 with st.expander("🔧 Diagnostic des données"):
